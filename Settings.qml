@@ -95,7 +95,7 @@ ColumnLayout {
         onTextChanged: { root.s.wallpaperDirectory = text; root.save(); }
     }
     Label {
-        text: "Override the wallpaper directory. Leave empty to follow the current wallpaper's directory."
+        text: "Override the wallpaper directory. Leave empty to use Noctalia's wallpaper directory."
         font.pixelSize: 12; opacity: 0.6; wrapMode: Text.WordWrap; Layout.fillWidth: true
     }
 

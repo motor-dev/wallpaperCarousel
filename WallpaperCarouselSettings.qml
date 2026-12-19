@@ -76,7 +76,7 @@ PluginSettings {
     StringSetting {
         settingKey: "wallpaperDirectory"
         label: "Wallpaper Directory"
-        description: "Override the wallpaper directory. Leave empty to follow system wallpaper."
+        description: "Override the wallpaper directory. Leave empty to use the wallpaper folders from DMS settings (or the current wallpaper's folder if none are set)."
         placeholder: "/home/user/Pictures/Wallpapers"
         defaultValue: ""
     }

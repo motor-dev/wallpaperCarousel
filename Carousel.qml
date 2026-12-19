@@ -24,6 +24,15 @@ Item {
     // video files are not listed at all, since picking one would do nothing.
     property bool supportsVideo: false
 
+    // Shells with a wallpaper library of their own (DMS: several folders, each
+    // optionally recursive) hand over the finished list instead of a folder:
+    // [{ path, mtime }] in display order, mtime in seconds or ms (optional).
+    // null means "no library, scan defaultWallpaperFolder". The plugin's own
+    // wallpaperDirectory override still wins over a library.
+    property var libraryEntries: null
+    property bool libraryLoaded: true
+    property string libraryEmptyHint: "None of the wallpaper folders in your shell settings contain images."
+
     // Screen hint for the noctalia v5 wrapper. The wrapper can't detect the focused screen itself.
     // getFocusedScreen(hint) receives this; DMS and Noctalia v4 wrappers that do
     // their own detection can simply ignore the argument.
@@ -64,6 +73,9 @@ Item {
         const ov = (cfg.wallpaperDirectory ?? "").trim();
         return ov || defaultWallpaperFolder;
     }
+    readonly property bool _useLibrary: libraryEntries !== null && libraryEntries !== undefined && !(cfg.wallpaperDirectory ?? "").trim()
+    // _folderCache key of the active source; cannot collide with a folder path.
+    readonly property string _sourceKey: _useLibrary ? "\u0000library" : wallpaperFolder
 
     readonly property string _carouselMode: cfg.carouselMode ?? "wrap"
     readonly property bool _isInfinite: _carouselMode === "infinite"
@@ -84,9 +96,16 @@ Item {
         return strip(a) === strip(b);
     }
     readonly property bool _folderValid: {
+        if (_useLibrary)
+            return true;
         folderModel.status;
         return _sameFolder(folderModel.folder, wallpaperFolderUrl);
     }
+
+    // Library entries as built by the last sync; the folder path reads its model.
+    property var _libraryBuilt: []
+    readonly property int _sourceCount: _useLibrary ? _libraryBuilt.length : folderModel.count
+    readonly property bool _sourceReady: _useLibrary ? libraryLoaded : folderModel.status === FolderListModel.Ready
     readonly property var _noMatchFilters: ["\u0001"]
 
     // ── Folder cache ──────────────────────────────────────────────────────────
@@ -169,12 +188,53 @@ Item {
     function _entryAt(model, i) {
         const fileName = model.get(i, "fileName");
         const isVideo = _isVideoName(fileName);
+        const filePath = model.get(i, "filePath");
         return {
             fileName: fileName,
+            filePath: filePath,
             fileUrl: model.get(i, "fileUrl").toString(),
             isVideo: isVideo,
-            thumbPath: isVideo ? _thumbPathFor(model.get(i, "filePath"), model.get(i, "fileModified")) : ""
+            thumbPath: isVideo ? _thumbPathFor(filePath, model.get(i, "fileModified")) : ""
         };
+    }
+
+    // Same shape as _entryAt, from the wrapper's library list. Files the carousel
+    // cannot show (or, without video support, apply) are dropped here.
+    readonly property var _listedExtensions: {
+        const exts = {};
+        for (const f of _nameFilters)
+            exts[f.substring(2)] = true;
+        return exts;
+    }
+    function _buildLibraryEntries() {
+        const out = [];
+        for (const item of (libraryEntries || [])) {
+            const filePath = typeof item === "string" ? item : (item?.path ?? "");
+            if (!filePath)
+                continue;
+            const fileName = filePath.substring(filePath.lastIndexOf("/") + 1);
+            const dot = fileName.lastIndexOf(".");
+            if (dot < 0 || !_listedExtensions[fileName.substring(dot + 1).toLowerCase()])
+                continue;
+            const isVideo = _isVideoName(fileName);
+            // FolderListModel hands out a Date; seconds are told apart from ms by size.
+            let mtime = typeof item === "string" ? 0 : Number(item.mtime) || 0;
+            if (mtime > 0 && mtime < 1e11)
+                mtime *= 1000;
+            out.push({
+                fileName: fileName,
+                filePath: filePath,
+                fileUrl: "file://" + filePath.split("/").map(s => encodeURIComponent(s)).join("/"),
+                isVideo: isVideo,
+                thumbPath: isVideo ? _thumbPathFor(filePath, mtime) : ""
+            });
+        }
+        return out;
+    }
+
+    // The entry at folder index i of the active source.
+    function _sourceEntryAt(i) {
+        return _useLibrary ? _libraryBuilt[i] : _entryAt(folderModel, i);
     }
 
     function _requestThumbs(entries) {
@@ -183,7 +243,7 @@ Item {
             if (!e.isVideo || _thumbState[e.thumbPath] !== undefined || _thumbQueued[e.thumbPath])
                 continue;
             _thumbQueued[e.thumbPath] = true;
-            _thumbQueue.push(decodeURIComponent(e.fileUrl.replace(/^file:\/\//, "")), e.thumbPath);
+            _thumbQueue.push(e.filePath, e.thumbPath);
             added = true;
         }
         if (added && !thumbProcess.running)
@@ -275,20 +335,23 @@ Item {
     Component.onCompleted: _probeMultimedia()
 
     onCurrentWallpaperPathChanged: {
-        if (folderModel.status === FolderListModel.Ready && folderModel.count > 0) {
+        if (root._sourceReady && root._sourceCount > 0) {
             root._currentCacheIndex = root._findCurrentIndex();
             root._rebuildCacheEntries();
         }
     }
 
     on_WrapsIndexChanged: {
-        if (folderModel.status === FolderListModel.Ready && folderModel.count > 0)
+        if (root._sourceReady && root._sourceCount > 0)
             root._rebuildCacheEntries();
     }
 
-    onWallpaperFolderUrlChanged: {
+    // A different folder, or a switch between folder and library: show what is
+    // cached for it at once, then rescan.
+    on_SourceKeyChanged: {
         modelSyncTimer.stop();
-        const cached = _folderCache[wallpaperFolder];
+        root._libraryBuilt = [];
+        const cached = _folderCache[_sourceKey];
         if (cached) {
             _populateStableModel(cached);
             carousel.tryFocus();
@@ -296,6 +359,16 @@ Item {
             stableModel.clear();
         }
         root._initialSyncDone = false;
+        if (root._useLibrary)
+            Qt.callLater(root._syncLibrary);
+    }
+
+    onLibraryEntriesChanged: Qt.callLater(root._syncLibrary)
+    onLibraryLoadedChanged: Qt.callLater(root._syncLibrary)
+
+    function _syncLibrary() {
+        if (root._useLibrary && root.libraryLoaded)
+            root._syncStableModel();
     }
 
     ListModel {
@@ -314,18 +387,17 @@ Item {
     FolderListModel {
         id: folderModel
         folder: root.wallpaperFolderUrl
-        nameFilters: root._folderValid ? root._nameFilters : root._noMatchFilters
+        // Idle while a library is the source.
+        nameFilters: root._folderValid && !root._useLibrary ? root._nameFilters : root._noMatchFilters
         showDirs: false
         sortField: FolderListModel.Name
 
         onStatusChanged: {
-            if (status === FolderListModel.Ready && !root._initialSyncDone) {
+            if (status === FolderListModel.Ready && !root._initialSyncDone && !root._useLibrary)
                 root._syncStableModel();
-                root._initialSyncDone = true;
-            }
         }
         onCountChanged: {
-            if (root._initialSyncDone)
+            if (root._initialSyncDone && !root._useLibrary)
                 modelSyncTimer.restart();
         }
     }
@@ -338,15 +410,22 @@ Item {
         return entries;
     }
 
+    // The exact path wins; failing that (a path spelled differently, e.g. through
+    // a symlink), the first file of the same name.
     function _findCurrentIndex() {
-        const fileName = (root.currentWallpaperPath || "").split('/').pop();
+        const current = root.currentWallpaperPath || "";
+        const fileName = current.split('/').pop();
         if (!fileName)
             return 0;
-        for (let i = 0; i < folderModel.count; i++) {
-            if (folderModel.get(i, "fileName") === fileName)
+        let byName = -1;
+        for (let i = 0; i < root._sourceCount; i++) {
+            const e = root._sourceEntryAt(i);
+            if (e.filePath === current)
                 return i;
+            if (byName < 0 && e.fileName === fileName)
+                byName = i;
         }
-        return 0;
+        return Math.max(0, byName);
     }
 
     // While browsing, the pre-cache window follows the highlighted tile rather than
@@ -366,7 +445,7 @@ Item {
 
     function _followViewIndex(viewIndex) {
         // Search results are a filtered list whose indices are not folder indices.
-        const count = folderModel.count;
+        const count = root._sourceCount;
         if (!overlay.visible || carousel.searchActive || viewIndex < 0 || count === 0)
             return;
         // The infinite view repeats the folder list, so fold its index back.
@@ -390,7 +469,7 @@ Item {
 
     // Once closed, re-centre on the applied wallpaper so the next open is instant.
     onOverlayVisibleChanged: {
-        if (overlayVisible || folderModel.status !== FolderListModel.Ready || folderModel.count === 0)
+        if (overlayVisible || !root._sourceReady || root._sourceCount === 0)
             return;
         cacheFollowTimer.stop();
         root._scrollDirection = 0;
@@ -402,7 +481,7 @@ Item {
     // and `behind` steps against it. Wrap/infinite: neighbours of the first item are
     // the last items (and vice versa), so it wraps around the ends; standard clamps.
     function _windowIndices(center, ahead, behind, direction) {
-        const count = folderModel.count;
+        const count = root._sourceCount;
         const dir = direction < 0 ? -1 : 1;
         const out = [];
         const seen = {};
@@ -427,7 +506,7 @@ Item {
     }
 
     function _rebuildCacheEntries() {
-        const count = folderModel.count;
+        const count = root._sourceCount;
         if (count === 0) {
             root._setCacheEntries([], []);
             return;
@@ -439,10 +518,10 @@ Item {
         // Runs every 150 ms while scrolling: read the entries already built by the
         // folder scan instead of querying the model (and hashing) per index. The
         // cache can lag the model by the sync debounce; fall back for that window.
-        const cached = root._folderCache[root.wallpaperFolder];
+        const cached = root._folderCache[root._sourceKey];
         const entries = (cached && cached.length === count) ? cached : null;
         const urlsOf = indices => indices.map(i => {
-            const e = entries ? entries[i] : root._entryAt(folderModel, i);
+            const e = entries ? entries[i] : root._sourceEntryAt(i);
             return root._tileSource(e.fileUrl, e.thumbPath);
         }).filter(u => u !== "");
 
@@ -473,7 +552,7 @@ Item {
     function _populateStableModel(entries) {
         const activeView = root._currentView;
         const savedIndex = activeView.currentIndex;
-        const savedFile = (savedIndex >= 0 && savedIndex < stableModel.count) ? stableModel.get(savedIndex).fileName : "";
+        const savedFile = (savedIndex >= 0 && savedIndex < stableModel.count) ? stableModel.get(savedIndex).filePath : "";
 
         stableModel.clear();
         for (let i = 0; i < entries.length; i++)
@@ -492,7 +571,7 @@ Item {
 
         if (savedFile) {
             for (let i = 0; i < stableModel.count; i++) {
-                if (stableModel.get(i).fileName === savedFile) {
+                if (stableModel.get(i).filePath === savedFile) {
                     activeView.currentIndex = i;
                     break;
                 }
@@ -501,8 +580,15 @@ Item {
     }
 
     function _syncStableModel() {
-        const entries = _readFolderModel(folderModel);
-        root._folderCache[root.wallpaperFolder] = entries;
+        let entries;
+        if (root._useLibrary) {
+            entries = _buildLibraryEntries();
+            _requestThumbs(entries);
+            root._libraryBuilt = entries;
+        } else {
+            entries = _readFolderModel(folderModel);
+        }
+        root._folderCache[root._sourceKey] = entries;
         _populateStableModel(entries);
         root._currentCacheIndex = root._findCurrentIndex();
         root._rebuildCacheEntries();
@@ -512,7 +598,7 @@ Item {
 
     function _applySearch() {
         const text = carousel._searchText.toLowerCase();
-        const allEntries = root._folderCache[root.wallpaperFolder] || [];
+        const allEntries = root._folderCache[root._sourceKey] || [];
         filteredModel.clear();
         const entries = text.length === 0 ? allEntries : allEntries.filter(e => e.fileName.toLowerCase().indexOf(text) !== -1);
         for (let i = 0; i < entries.length; i++)
@@ -689,14 +775,20 @@ Item {
                     return;
 
                 let targetIndex = 0;
-                const currentFile = (root.currentWallpaperPath || "").split('/').pop();
+                const currentPath = root.currentWallpaperPath || "";
+                const currentFile = currentPath.split('/').pop();
                 if (currentFile && stableModel.count > 0) {
+                    let byName = -1;
                     for (let i = 0; i < stableModel.count; i++) {
-                        if (stableModel.get(i).fileName === currentFile) {
-                            targetIndex = i;
+                        const e = stableModel.get(i);
+                        if (e.filePath === currentPath) {
+                            byName = i;
                             break;
                         }
+                        if (byName < 0 && e.fileName === currentFile)
+                            byName = i;
                     }
+                    targetIndex = Math.max(0, byName);
                 }
 
                 const v = root._currentView;
@@ -719,7 +811,7 @@ Item {
             readonly property int cornerRadius: (root.cfg.cornerRadius !== undefined) ? parseInt(root.cfg.cornerRadius) : 0
             readonly property bool enableRounding: cornerRadius > 0
             readonly property real skewFactor: -0.35
-            readonly property int _baseWallpaperCount: folderModel.count
+            readonly property int _baseWallpaperCount: root._sourceCount
 
             readonly property real selectedScale: {
                 let val = (root.cfg.selectedScale !== undefined) ? parseFloat(root.cfg.selectedScale) : 108;
@@ -786,6 +878,7 @@ Item {
 
                     required property int index
                     required property string fileName
+                    required property string filePath
                     required property string fileUrl
                     required property bool isVideo
                     required property string thumbPath
@@ -838,7 +931,7 @@ Item {
                     function pickWallpaper() {
                         if (carousel.confirmingIndex >= 0)
                             return;
-                        carousel.confirmPick(index, root.wallpaperFolder + "/" + fileName);
+                        carousel.confirmPick(index, filePath);
                     }
 
                     MouseArea {
@@ -1365,11 +1458,11 @@ Item {
         Column {
             anchors.centerIn: parent
             spacing: root.uiSpacing
-            visible: overlay.visible && (root._folderValid || !root.hasWallpaperConfigured) && folderModel.status === FolderListModel.Ready && folderModel.count === 0
+            visible: overlay.visible && (root._folderValid || !root.hasWallpaperConfigured) && root._sourceReady && root._sourceCount === 0
 
             Text {
                 anchors.horizontalCenter: parent.horizontalCenter
-                text: root.hasWallpaperConfigured ? "No images found in wallpaper folder" : "No wallpaper configured"
+                text: !root.hasWallpaperConfigured ? "No wallpaper configured" : root._useLibrary ? "No images found in wallpaper folders" : "No images found in wallpaper folder"
                 font.family: root.fontFamily
                 font.pixelSize: root.fontSizeTitle
                 font.bold: true
@@ -1377,7 +1470,7 @@ Item {
             }
             Text {
                 anchors.horizontalCenter: parent.horizontalCenter
-                text: root.hasWallpaperConfigured ? "The folder '" + root.wallpaperFolder + "' is empty.\nAdd images or choose a different wallpaper directory." : root.shellSettingsHint
+                text: !root.hasWallpaperConfigured ? root.shellSettingsHint : root._useLibrary ? root.libraryEmptyHint : "The folder '" + root.wallpaperFolder + "' is empty.\nAdd images or choose a different wallpaper directory."
                 font.family: root.fontFamily
                 font.pixelSize: root.fontSizeMedium
                 color: root.onScrimSecondaryTextColor
