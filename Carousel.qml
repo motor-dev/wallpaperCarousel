@@ -380,6 +380,25 @@ Item {
         overlay.visible = false;
     }
 
+    // Mouse wheel / touchpad: one step per 120 units of angleDelta (one notch).
+    property real _wheelAcc: 0
+    function _wheelStep(delta) {
+        if (carousel.confirmingIndex >= 0 || delta === 0)
+            return;
+        if (Math.sign(delta) !== Math.sign(_wheelAcc))
+            _wheelAcc = 0;
+        _wheelAcc += delta;
+        const v = root._currentView;
+        while (_wheelAcc >= 120) {
+            _wheelAcc -= 120;
+            v.decrementCurrentIndex();
+        }
+        while (_wheelAcc <= -120) {
+            _wheelAcc += 120;
+            v.incrementCurrentIndex();
+        }
+    }
+
     function cycle(direction: int): string {
         const v = root._currentView;
         if (!overlay.visible) {
@@ -789,6 +808,21 @@ Item {
                 pathItemCount: Math.max(1, Math.min(stableModel.count, Math.ceil(width / carousel.itemWidth) + 4))
                 cacheItemCount: 4
 
+                // Handlers on the view itself: they see wheel events before the
+                // view does (the ListView would otherwise free-scroll on
+                // horizontal wheel). WheelHandler only takes one orientation.
+                WheelHandler {
+                    target: null
+                    acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                    onWheel: event => root._wheelStep(event.angleDelta.y)
+                }
+                WheelHandler {
+                    target: null
+                    orientation: Qt.Horizontal
+                    acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                    onWheel: event => root._wheelStep(event.angleDelta.x)
+                }
+
                 preferredHighlightBegin: 0.5
                 preferredHighlightEnd: 0.5
                 highlightRangeMode: PathView.StrictlyEnforceRange
@@ -855,6 +889,22 @@ Item {
                 orientation: ListView.Horizontal
                 clip: false
                 cacheBuffer: 5000
+                keyNavigationWraps: root._wrapsIndex
+
+                // Handlers on the view itself: they see wheel events before the
+                // view does (the ListView would otherwise free-scroll on
+                // horizontal wheel). WheelHandler only takes one orientation.
+                WheelHandler {
+                    target: null
+                    acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                    onWheel: event => root._wheelStep(event.angleDelta.y)
+                }
+                WheelHandler {
+                    target: null
+                    orientation: Qt.Horizontal
+                    acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                    onWheel: event => root._wheelStep(event.angleDelta.x)
+                }
 
                 highlightRangeMode: ListView.StrictlyEnforceRange
                 preferredHighlightBegin: (width / 2) - (carousel.itemWidth / 2)
@@ -877,16 +927,10 @@ Item {
                         searchInput.forceActiveFocus();
                         event.accepted = true;
                     } else if (event.key === Qt.Key_Left || event.key === Qt.Key_H) {
-                        if (currentIndex > 0)
-                            decrementCurrentIndex();
-                        else if (root._wrapsIndex)
-                            currentIndex = count - 1;
+                        decrementCurrentIndex();
                         event.accepted = true;
                     } else if (event.key === Qt.Key_Right || event.key === Qt.Key_L) {
-                        if (currentIndex < count - 1)
-                            incrementCurrentIndex();
-                        else if (root._wrapsIndex)
-                            currentIndex = 0;
+                        incrementCurrentIndex();
                         event.accepted = true;
                     } else if (event.key === Qt.Key_Home) {
                         currentIndex = 0;
