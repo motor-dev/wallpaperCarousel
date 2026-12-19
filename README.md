@@ -11,6 +11,8 @@ A [DankMaterialShell](https://danklinux.com/) and [Noctalia](https://noctalia.de
 
 Wallpaper Carousel scans your current wallpaper directory and displays all images in an animated 3D-skewed carousel. Navigate with keyboard or mouse, press Enter to apply. Thumbnails around the current wallpaper are pre-cached in memory for instant opening; the **Cache Size** setting controls how many.
 
+**Video wallpapers (DankMaterialShell):** video files (mp4, webm, mkv, mov, avi, m4v) are listed too. Their tiles show a still frame, extracted once to `~/.cache/wallpaperCarousel/thumbs` with `ffmpegthumbnailer` (recommended) or, failing that, `ffmpeg`; with neither installed they show a placeholder and can still be picked. If QtMultimedia is installed, the selected video tile plays a muted preview (setting: **Play Video Previews**).
+
 This plugin integrates with all shell features — selecting a wallpaper updates the shell wallpaper, color scheme, and wallpaper animations configured in the shell.
 
 https://github.com/user-attachments/assets/39bcde76-7d7b-40c0-a083-3b8961edf10b

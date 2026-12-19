@@ -165,6 +165,17 @@ PluginSettings {
     }
 
     SelectionSetting {
+        settingKey: "videoPreview"
+        label: "Play Video Previews"
+        description: "Play the selected video wallpaper in its tile (needs QtMultimedia). Other video tiles show a still frame."
+        defaultValue: "true"
+        options: [
+            { label: "Enabled", value: "true" },
+            { label: "Disabled", value: "false" }
+        ]
+    }
+
+    SelectionSetting {
         settingKey: "enableHoldExpand"
         label: "Hold to Expand"
         description: "Dwell on a tile to trigger a large immersive preview."

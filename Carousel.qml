@@ -20,6 +20,9 @@ Item {
     // () => Screen | null
     property bool hasWallpaperConfigured: true
     property string shellSettingsHint: "Open your shell settings → Wallpaper to configure a wallpaper directory."
+    // Only a wrapper whose shell can apply a video wallpaper sets this; otherwise
+    // video files are not listed at all, since picking one would do nothing.
+    property bool supportsVideo: false
 
     // Screen hint for the noctalia v5 wrapper. The wrapper can't detect the focused screen itself.
     // getFocusedScreen(hint) receives this; DMS and Noctalia v4 wrappers that do
@@ -124,7 +127,152 @@ Item {
         }
     }
 
-    readonly property var _nameFilters: ["*.jpg", "*.jpeg", "*.png", "*.webp", "*.gif", "*.bmp", "*.jxl", "*.avif", "*.heif", "*.exr"]
+    readonly property var _imageFilters: ["*.jpg", "*.jpeg", "*.png", "*.webp", "*.gif", "*.bmp", "*.jxl", "*.avif", "*.heif", "*.exr"]
+    readonly property var _videoExtensions: ["mp4", "webm", "mkv", "mov", "avi", "m4v"]
+    readonly property var _nameFilters: supportsVideo ? _imageFilters.concat(_videoExtensions.map(e => "*." + e)) : _imageFilters
+
+    // ── Video thumbnails ──────────────────────────────────────────────────────
+    // A video tile shows a still frame extracted once to a disk cache, so it goes
+    // through the same Image pipeline (and pre-cache window) as a picture. The
+    // name hashes path and mtime: a replaced file gets a new thumbnail.
+    readonly property bool videoPreviewEnabled: supportsVideo && !(cfg.videoPreview === false || cfg.videoPreview === "false")
+    readonly property string _thumbDir: {
+        const xdg = Quickshell.env("XDG_CACHE_HOME");
+        return (xdg ? xdg : Quickshell.env("HOME") + "/.cache") + "/wallpaperCarousel/thumbs";
+    }
+    // thumbnail path → "ok" | "fail"; absent while not generated yet.
+    property var _thumbState: ({})
+    property int _thumbRevision: 0           // bumped when _thumbState changes
+    property var _thumbQueue: []             // [videoPath, thumbPath, ...] awaiting the generator
+    property var _thumbQueued: ({})          // thumbPath → true, queued or in flight
+    property string _thumbTool: ""           // what the generator found: ffmpegthumbnailer | ffmpeg | none
+
+    function _isVideoName(name) {
+        const dot = name.lastIndexOf(".");
+        return dot >= 0 && _videoExtensions.indexOf(name.substring(dot + 1).toLowerCase()) >= 0;
+    }
+
+    function _thumbPathFor(filePath, modified) {
+        const stamp = modified ? new Date(modified).getTime() : 0;
+        return _thumbDir + "/" + Qt.md5(filePath + ":" + stamp) + ".jpg";
+    }
+
+    // What a tile (and the pre-cache window) loads. Must be the same string in
+    // both places, or the pre-cache does not help.
+    function _tileSource(fileUrl, thumbPath) {
+        if (!thumbPath)
+            return fileUrl;
+        _thumbRevision;
+        return _thumbState[thumbPath] === "ok" ? "file://" + thumbPath : "";
+    }
+
+    function _entryAt(model, i) {
+        const fileName = model.get(i, "fileName");
+        const isVideo = _isVideoName(fileName);
+        return {
+            fileName: fileName,
+            fileUrl: model.get(i, "fileUrl").toString(),
+            isVideo: isVideo,
+            thumbPath: isVideo ? _thumbPathFor(model.get(i, "filePath"), model.get(i, "fileModified")) : ""
+        };
+    }
+
+    function _requestThumbs(entries) {
+        let added = false;
+        for (const e of entries) {
+            if (!e.isVideo || _thumbState[e.thumbPath] !== undefined || _thumbQueued[e.thumbPath])
+                continue;
+            _thumbQueued[e.thumbPath] = true;
+            _thumbQueue.push(decodeURIComponent(e.fileUrl.replace(/^file:\/\//, "")), e.thumbPath);
+            added = true;
+        }
+        if (added && !thumbProcess.running)
+            _startThumbProcess();
+    }
+
+    function _startThumbProcess() {
+        if (_thumbQueue.length === 0)
+            return;
+        // One process per batch; it reports each file as soon as it is done.
+        const batch = _thumbQueue.splice(0, 64);
+        thumbProcess.command = ["sh", "-c", _thumbScript, "sh", _thumbDir].concat(batch);
+        thumbProcess.running = true;
+    }
+
+    // Prefers ffmpegthumbnailer (fast seek, skips black frames), falls back to the
+    // ffmpeg CLI. With neither, every file reports "fail" and its tile shows a
+    // placeholder; it can still be picked. Already-cached files report "ok"
+    // without being decoded again.
+    readonly property string _thumbScript: `
+        dir=$1; shift
+        mkdir -p "$dir" || exit 1
+        if command -v ffmpegthumbnailer >/dev/null 2>&1; then tool=ffmpegthumbnailer
+        elif command -v ffmpeg >/dev/null 2>&1; then tool=ffmpeg
+        else tool=none; fi
+        echo "tool $tool"
+        while [ $# -ge 2 ]; do
+            in=$1; out=$2; shift 2
+            if [ -s "$out" ]; then echo "ok $out"; continue; fi
+            tmp="$out.part.jpg"
+            case $tool in
+            ffmpegthumbnailer) ffmpegthumbnailer -i "$in" -o "$tmp" -s 1280 -t 10% -q 8 -c jpeg >/dev/null 2>&1 ;;
+            ffmpeg) ffmpeg -nostdin -loglevel error -y -ss 1 -i "$in" -frames:v 1 -vf "scale=-2:720" -q:v 4 "$tmp" >/dev/null 2>&1
+                    [ -s "$tmp" ] || ffmpeg -nostdin -loglevel error -y -i "$in" -frames:v 1 -vf "scale=-2:720" -q:v 4 "$tmp" >/dev/null 2>&1 ;;
+            esac
+            if [ -s "$tmp" ] && mv -f "$tmp" "$out"; then echo "ok $out"
+            else rm -f "$tmp"; echo "fail $out"; fi
+        done`
+
+    Process {
+        id: thumbProcess
+        stdout: SplitParser {
+            onRead: line => {
+                const sp = line.indexOf(" ");
+                const status = line.substring(0, sp);
+                const path = line.substring(sp + 1);
+                if (status === "tool") {
+                    if (path !== root._thumbTool && path !== "ffmpegthumbnailer")
+                        console.warn("WallpaperCarousel: ffmpegthumbnailer not found, " + (path === "ffmpeg" ? "using ffmpeg for video thumbnails" : "and no ffmpeg either: video tiles get a placeholder"));
+                    root._thumbTool = path;
+                    return;
+                }
+                delete root._thumbQueued[path];
+                root._thumbState[path] = status;
+                root._thumbRevision++;
+                thumbCacheRefresh.restart();
+            }
+        }
+        onExited: {
+            if (root._thumbQueue.length > 0)
+                root._startThumbProcess();
+        }
+    }
+
+    // New thumbnails change what the pre-cache window should hold; batch the
+    // rebuild rather than doing it once per finished file.
+    Timer {
+        id: thumbCacheRefresh
+        interval: 200
+        onTriggered: root._rebuildCacheEntries()
+    }
+
+    // QtMultimedia is optional: compile the preview once and see if it loads.
+    // A var property, not a Component one: that keeps the JS-created component
+    // referenced, where a QObject-typed property would let it be collected.
+    property var _videoComponent: null
+    property bool _multimediaProbed: false
+    function _probeMultimedia() {
+        if (!supportsVideo || _multimediaProbed)
+            return;
+        _multimediaProbed = true;
+        const c = Qt.createComponent(Qt.resolvedUrl("VideoPreview.qml"));
+        if (c.status === Component.Ready)
+            _videoComponent = c;
+        else
+            console.warn("WallpaperCarousel: QtMultimedia unavailable, video tiles show a still frame only (" + c.errorString().trim() + ")");
+    }
+    onSupportsVideoChanged: _probeMultimedia()
+    Component.onCompleted: _probeMultimedia()
 
     onCurrentWallpaperPathChanged: {
         if (folderModel.status === FolderListModel.Ready && folderModel.count > 0) {
@@ -185,10 +333,8 @@ Item {
     function _readFolderModel(model) {
         var entries = [];
         for (var i = 0; i < model.count; i++)
-            entries.push({
-                fileName: model.get(i, "fileName"),
-                fileUrl: model.get(i, "fileUrl").toString()
-            });
+            entries.push(_entryAt(model, i));
+        _requestThumbs(entries);
         return entries;
     }
 
@@ -290,7 +436,10 @@ Item {
         const center = Math.max(0, Math.min(count - 1, found));
         const parsed = parseInt(root.cfg.cacheSize);
         const cacheSize = Math.max(1, isNaN(parsed) ? 30 : parsed);  // 30 = settings default
-        const urlsOf = indices => indices.map(i => folderModel.get(i, "fileUrl").toString());
+        const urlsOf = indices => indices.map(i => {
+            const e = root._entryAt(folderModel, i);
+            return root._tileSource(e.fileUrl, e.thumbPath);
+        }).filter(u => u !== "");
 
         // The window covers the whole folder: cache everything, nearest-first.
         if (cacheSize >= count) {
@@ -385,6 +534,7 @@ Item {
         if (focusedScreen)
             overlay.screen = focusedScreen;
         overlay.visible = true;
+        carousel.restartVideoSettle();
         searchInput.text = "";
         carousel.searchVisible = false;
         carousel.tryFocus();
@@ -589,6 +739,18 @@ Item {
 
             property int confirmingIndex: -1
 
+            // The video preview starts only after the selection rests briefly.
+            property bool videoSettled: false
+            function restartVideoSettle() {
+                videoSettled = false;
+                videoSettleTimer.restart();
+            }
+            Timer {
+                id: videoSettleTimer
+                interval: 350
+                onTriggered: carousel.videoSettled = true
+            }
+
             function confirmPick(idx, path) {
                 confirmingIndex = idx;
                 confirmTimer.start();
@@ -620,6 +782,11 @@ Item {
                     required property int index
                     required property string fileName
                     required property string fileUrl
+                    required property bool isVideo
+                    required property string thumbPath
+
+                    readonly property string tileSource: root._tileSource(fileUrl, thumbPath)
+                    readonly property bool imageReady: innerImage.status === Image.Ready
 
                     readonly property bool _effectivelyInfinite: root._isInfinite && !carousel.searchActive
 
@@ -769,25 +936,78 @@ Item {
 
                             Image {
                                 anchors.fill: parent
-                                source: delegateRoot.fileUrl
+                                source: delegateRoot.tileSource
                                 sourceSize: (carousel.heldIndex === delegateRoot.index) ? Qt.size(width, height) : Qt.size(carousel.itemWidth, carousel.itemHeight)
                                 // Must match innerImage and the pre-cache window: fillMode is part of
                                 // Qt's image cache key, so any other mode decodes the file again.
                                 fillMode: Image.PreserveAspectCrop
                                 asynchronous: true
-                                visible: innerImage.status === Image.Ready
+                                visible: delegateRoot.imageReady
+                            }
+
+                            // Border for a video tile that has no still frame (yet).
+                            Rectangle {
+                                anchors.fill: parent
+                                color: root.onScrimTertiaryTextColor
+                                visible: delegateRoot.isVideo && !delegateRoot.imageReady
                             }
 
                             Item {
                                 anchors.fill: parent
                                 anchors.margins: carousel.borderWidth
-                                visible: innerImage.status === Image.Ready
+                                visible: delegateRoot.imageReady || delegateRoot.isVideo
 
                                 Rectangle {
                                     anchors.fill: parent
                                     color: "black"
                                 }
                                 clip: true
+
+                                // Placeholder while the thumbnail is generated, or when it
+                                // cannot be (no ffmpegthumbnailer/ffmpeg, unreadable file).
+                                Column {
+                                    anchors.centerIn: parent
+                                    width: parent.width - 2 * root.uiSpacing
+                                    spacing: root.uiSpacing / 2
+                                    visible: delegateRoot.isVideo && !delegateRoot.imageReady
+                                    transform: Matrix4x4 {
+                                        property real s: -carousel.skewFactor
+                                        matrix: Qt.matrix4x4(1, s, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
+                                    }
+
+                                    Text {
+                                        width: parent.width
+                                        horizontalAlignment: Text.AlignHCenter
+                                        text: "▶"
+                                        color: root.onScrimSecondaryTextColor
+                                        font.pixelSize: root.fontSizeTitle * 2
+                                    }
+                                    Text {
+                                        width: parent.width
+                                        horizontalAlignment: Text.AlignHCenter
+                                        wrapMode: Text.Wrap
+                                        maximumLineCount: 3
+                                        elide: Text.ElideRight
+                                        text: delegateRoot.fileName
+                                        color: root.onScrimTextColor
+                                        font.family: root.fontFamily
+                                        font.pixelSize: root.fontSizeMedium
+                                    }
+                                    Text {
+                                        width: parent.width
+                                        horizontalAlignment: Text.AlignHCenter
+                                        wrapMode: Text.Wrap
+                                        text: {
+                                            root._thumbRevision;
+                                            if (root._thumbState[delegateRoot.thumbPath] !== "fail")
+                                                return "Generating preview…";
+                                            return root._thumbTool === "none" ? "No preview: install ffmpegthumbnailer or ffmpeg" : "No preview available";
+                                        }
+                                        color: root.onScrimTertiaryTextColor
+                                        font.family: root.fontFamily
+                                        font.pixelSize: root.fontSizeSmall
+                                    }
+                                }
 
                                 Image {
                                     id: innerImage
@@ -796,13 +1016,52 @@ Item {
                                     width: parent.width + (parent.height * Math.abs(carousel.skewFactor)) + 50
                                     height: parent.height
                                     fillMode: Image.PreserveAspectCrop
-                                    source: delegateRoot.fileUrl
+                                    source: delegateRoot.tileSource
                                     sourceSize: (carousel.heldIndex === delegateRoot.index) ? Qt.size(width, height) : Qt.size(carousel.itemWidth, carousel.itemHeight)
                                     asynchronous: true
 
                                     transform: Matrix4x4 {
                                         property real s: -carousel.skewFactor
                                         matrix: Qt.matrix4x4(1, s, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
+                                    }
+                                }
+
+                                // The one live player: only the current tile, once the
+                                // carousel has settled on it, so scrolling never spins
+                                // up decoders. Absent without QtMultimedia.
+                                Loader {
+                                    anchors.fill: innerImage
+                                    transform: Matrix4x4 {
+                                        property real s: -carousel.skewFactor
+                                        matrix: Qt.matrix4x4(1, s, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
+                                    }
+                                    active: delegateRoot.isVideo && delegateRoot.isCurrent && carousel.videoSettled
+                                        && root.videoPreviewEnabled && root._videoComponent !== null
+                                        && overlay.visible && carousel.confirmingIndex < 0
+                                    sourceComponent: root._videoComponent
+                                    onLoaded: item.source = delegateRoot.fileUrl
+                                }
+
+                                // Marks a video tile whose still frame is showing.
+                                Rectangle {
+                                    anchors.top: parent.top
+                                    anchors.right: parent.right
+                                    anchors.margins: root.uiSpacing
+                                    width: 28
+                                    height: 28
+                                    radius: 14
+                                    color: "#99000000"
+                                    visible: delegateRoot.isVideo && delegateRoot.imageReady
+                                    transform: Matrix4x4 {
+                                        property real s: -carousel.skewFactor
+                                        matrix: Qt.matrix4x4(1, s, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
+                                    }
+                                    Text {
+                                        anchors.centerIn: parent
+                                        anchors.horizontalCenterOffset: 1
+                                        text: "▶"
+                                        color: "white"
+                                        font.pixelSize: 13
                                     }
                                 }
                             }
@@ -876,6 +1135,7 @@ Item {
                 onCurrentIndexChanged: {
                     carousel.heldIndex = -1;
                     holdTimer.restart();
+                    carousel.restartVideoSettle();
                     root._followViewIndex(currentIndex);
                 }
 
@@ -964,6 +1224,7 @@ Item {
                 onCurrentIndexChanged: {
                     carousel.heldIndex = -1;
                     holdTimer.restart();
+                    carousel.restartVideoSettle();
                     root._followViewIndex(currentIndex);
                 }
             }
@@ -1181,7 +1442,7 @@ Item {
                             width: carousel.itemWidth
                             height: carousel.itemHeight
                             asynchronous: true
-                            source: fileUrl
+                            source: root._isVideoName(fileName) ? root._tileSource("", root._thumbPathFor(filePath, fileModified)) : fileUrl
                             sourceSize: Qt.size(carousel.itemWidth, carousel.itemHeight)
                             fillMode: Image.PreserveAspectCrop
                         }

@@ -35,6 +35,7 @@ PluginComponent {
         }
 
         shellSettingsHint: "Open DankMaterialShell Settings → Wallpaper,\nenable DMS wallpaper management and select a wallpaper."
+        supportsVideo: true
 
         scrimColor: Theme.withAlpha(Theme.scrimColor, 0.8)
         searchBackgroundColor: Theme.surfaceContainerHigh
