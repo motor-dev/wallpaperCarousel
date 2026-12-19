@@ -436,8 +436,13 @@ Item {
         const center = Math.max(0, Math.min(count - 1, found));
         const parsed = parseInt(root.cfg.cacheSize);
         const cacheSize = Math.max(1, isNaN(parsed) ? 30 : parsed);  // 30 = settings default
+        // Runs every 150 ms while scrolling: read the entries already built by the
+        // folder scan instead of querying the model (and hashing) per index. The
+        // cache can lag the model by the sync debounce; fall back for that window.
+        const cached = root._folderCache[root.wallpaperFolder];
+        const entries = (cached && cached.length === count) ? cached : null;
         const urlsOf = indices => indices.map(i => {
-            const e = root._entryAt(folderModel, i);
+            const e = entries ? entries[i] : root._entryAt(folderModel, i);
             return root._tileSource(e.fileUrl, e.thumbPath);
         }).filter(u => u !== "");
 
@@ -963,52 +968,6 @@ Item {
                                 }
                                 clip: true
 
-                                // Placeholder while the thumbnail is generated, or when it
-                                // cannot be (no ffmpegthumbnailer/ffmpeg, unreadable file).
-                                Column {
-                                    anchors.centerIn: parent
-                                    width: parent.width - 2 * root.uiSpacing
-                                    spacing: root.uiSpacing / 2
-                                    visible: delegateRoot.isVideo && !delegateRoot.imageReady
-                                    transform: Matrix4x4 {
-                                        property real s: -carousel.skewFactor
-                                        matrix: Qt.matrix4x4(1, s, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
-                                    }
-
-                                    Text {
-                                        width: parent.width
-                                        horizontalAlignment: Text.AlignHCenter
-                                        text: "▶"
-                                        color: root.onScrimSecondaryTextColor
-                                        font.pixelSize: root.fontSizeTitle * 2
-                                    }
-                                    Text {
-                                        width: parent.width
-                                        horizontalAlignment: Text.AlignHCenter
-                                        wrapMode: Text.Wrap
-                                        maximumLineCount: 3
-                                        elide: Text.ElideRight
-                                        text: delegateRoot.fileName
-                                        color: root.onScrimTextColor
-                                        font.family: root.fontFamily
-                                        font.pixelSize: root.fontSizeMedium
-                                    }
-                                    Text {
-                                        width: parent.width
-                                        horizontalAlignment: Text.AlignHCenter
-                                        wrapMode: Text.Wrap
-                                        text: {
-                                            root._thumbRevision;
-                                            if (root._thumbState[delegateRoot.thumbPath] !== "fail")
-                                                return "Generating preview…";
-                                            return root._thumbTool === "none" ? "No preview: install ffmpegthumbnailer or ffmpeg" : "No preview available";
-                                        }
-                                        color: root.onScrimTertiaryTextColor
-                                        font.family: root.fontFamily
-                                        font.pixelSize: root.fontSizeSmall
-                                    }
-                                }
-
                                 Image {
                                     id: innerImage
                                     anchors.centerIn: parent
@@ -1030,6 +989,7 @@ Item {
                                 // carousel has settled on it, so scrolling never spins
                                 // up decoders. Absent without QtMultimedia.
                                 Loader {
+                                    id: playerLoader
                                     anchors.fill: innerImage
                                     transform: Matrix4x4 {
                                         property real s: -carousel.skewFactor
@@ -1042,26 +1002,81 @@ Item {
                                     onLoaded: item.source = delegateRoot.fileUrl
                                 }
 
-                                // Marks a video tile whose still frame is showing.
-                                Rectangle {
-                                    anchors.top: parent.top
-                                    anchors.right: parent.right
-                                    anchors.margins: root.uiSpacing
-                                    width: 28
-                                    height: 28
-                                    radius: 14
-                                    color: "#99000000"
-                                    visible: delegateRoot.isVideo && delegateRoot.imageReady
-                                    transform: Matrix4x4 {
-                                        property real s: -carousel.skewFactor
-                                        matrix: Qt.matrix4x4(1, s, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
-                                    }
-                                    Text {
-                                        anchors.centerIn: parent
-                                        anchors.horizontalCenterOffset: 1
-                                        text: "▶"
-                                        color: "white"
-                                        font.pixelSize: 13
+                                // Video-only decorations, created only for video tiles: the
+                                // infinite view creates and destroys tiles while scrolling,
+                                // so image tiles must not pay for them.
+                                Loader {
+                                    anchors.fill: parent
+                                    active: delegateRoot.isVideo
+                                    sourceComponent: Item {
+                                        // Placeholder while the thumbnail is generated, or when it
+                                        // cannot be (no ffmpegthumbnailer/ffmpeg, unreadable file).
+                                        Column {
+                                            anchors.centerIn: parent
+                                            width: parent.width - 2 * root.uiSpacing
+                                            spacing: root.uiSpacing / 2
+                                            visible: !delegateRoot.imageReady && !(playerLoader.item && playerLoader.item.position > 0)
+                                            transform: Matrix4x4 {
+                                                property real s: -carousel.skewFactor
+                                                matrix: Qt.matrix4x4(1, s, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
+                                            }
+
+                                            Text {
+                                                width: parent.width
+                                                horizontalAlignment: Text.AlignHCenter
+                                                text: "▶"
+                                                color: root.onScrimSecondaryTextColor
+                                                font.pixelSize: root.fontSizeTitle * 2
+                                            }
+                                            Text {
+                                                width: parent.width
+                                                horizontalAlignment: Text.AlignHCenter
+                                                wrapMode: Text.Wrap
+                                                maximumLineCount: 3
+                                                elide: Text.ElideRight
+                                                text: delegateRoot.fileName
+                                                color: root.onScrimTextColor
+                                                font.family: root.fontFamily
+                                                font.pixelSize: root.fontSizeMedium
+                                            }
+                                            Text {
+                                                width: parent.width
+                                                horizontalAlignment: Text.AlignHCenter
+                                                wrapMode: Text.Wrap
+                                                text: {
+                                                    root._thumbRevision;
+                                                    if (root._thumbState[delegateRoot.thumbPath] !== "fail")
+                                                        return "Generating preview…";
+                                                    return root._thumbTool === "none" ? "No preview: install ffmpegthumbnailer or ffmpeg" : "No preview available";
+                                                }
+                                                color: root.onScrimTertiaryTextColor
+                                                font.family: root.fontFamily
+                                                font.pixelSize: root.fontSizeSmall
+                                            }
+                                        }
+
+                                        // Marks a video tile whose still frame is showing.
+                                        Rectangle {
+                                            anchors.top: parent.top
+                                            anchors.right: parent.right
+                                            anchors.margins: root.uiSpacing
+                                            width: 28
+                                            height: 28
+                                            radius: 14
+                                            color: "#99000000"
+                                            visible: delegateRoot.imageReady
+                                            transform: Matrix4x4 {
+                                                property real s: -carousel.skewFactor
+                                                matrix: Qt.matrix4x4(1, s, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
+                                            }
+                                            Text {
+                                                anchors.centerIn: parent
+                                                anchors.horizontalCenterOffset: 1
+                                                text: "▶"
+                                                color: "white"
+                                                font.pixelSize: 13
+                                            }
+                                        }
                                     }
                                 }
                             }
