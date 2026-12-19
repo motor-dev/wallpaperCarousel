@@ -71,6 +71,21 @@ Item {
     readonly property var _currentView: (_isInfinite && !carousel.searchActive) ? pathView : listView
     readonly property string wallpaperFolderUrl: "file://" + wallpaperFolder
 
+    // FolderListModel silently rejects a folder that does not exist: it keeps
+    // its previous folder (initially the process's working directory) and still
+    // reports Ready, listing whatever is there. Compare what it actually holds
+    // against what was asked for. The fallback emits no folderChanged, so the
+    // binding also reads status to be re-evaluated once the model settles.
+    function _sameFolder(a, b) {
+        const strip = u => u.toString().replace(/\/+$/, "");
+        return strip(a) === strip(b);
+    }
+    readonly property bool _folderValid: {
+        folderModel.status;
+        return _sameFolder(folderModel.folder, wallpaperFolderUrl);
+    }
+    readonly property var _noMatchFilters: ["\u0001"]
+
     // ── Folder cache ──────────────────────────────────────────────────────────
     property var _folderCache: ({})
     property bool _initialSyncDone: false
@@ -151,7 +166,7 @@ Item {
     FolderListModel {
         id: folderModel
         folder: root.wallpaperFolderUrl
-        nameFilters: root._nameFilters
+        nameFilters: root._folderValid ? root._nameFilters : root._noMatchFilters
         showDirs: false
         sortField: FolderListModel.Name
 
@@ -1042,7 +1057,7 @@ Item {
         Column {
             anchors.centerIn: parent
             spacing: root.uiSpacing
-            visible: overlay.visible && (root.cfg.wallpaperDirectory ?? "").trim() && folderModel.status !== FolderListModel.Ready
+            visible: overlay.visible && root.hasWallpaperConfigured && !root._folderValid
 
             Text {
                 anchors.horizontalCenter: parent.horizontalCenter
@@ -1054,7 +1069,7 @@ Item {
             }
             Text {
                 anchors.horizontalCenter: parent.horizontalCenter
-                text: "The configured directory '" + (root.cfg.wallpaperDirectory ?? "") + "' does not exist.\nCheck the path in Wallpaper Carousel settings."
+                text: "The directory '" + root.wallpaperFolder + "' does not exist.\nCheck the path in Wallpaper Carousel settings."
                 font.family: root.fontFamily
                 font.pixelSize: root.fontSizeMedium
                 color: root.onScrimSecondaryTextColor
@@ -1074,7 +1089,7 @@ Item {
         Column {
             anchors.centerIn: parent
             spacing: root.uiSpacing
-            visible: overlay.visible && folderModel.status === FolderListModel.Ready && folderModel.count === 0
+            visible: overlay.visible && (root._folderValid || !root.hasWallpaperConfigured) && folderModel.status === FolderListModel.Ready && folderModel.count === 0
 
             Text {
                 anchors.horizontalCenter: parent.horizontalCenter
@@ -1141,10 +1156,14 @@ Item {
                 model: root.extraDirectories
                 Item {
                     property string dir: modelData
+                    readonly property bool dirValid: {
+                        extraFolderModel.status;
+                        return root._sameFolder(extraFolderModel.folder, "file://" + dir);
+                    }
                     FolderListModel {
                         id: extraFolderModel
                         folder: "file://" + dir
-                        nameFilters: root._nameFilters
+                        nameFilters: dirValid ? root._nameFilters : root._noMatchFilters
                         showDirs: false
                         sortField: FolderListModel.Name
                         onStatusChanged: {
